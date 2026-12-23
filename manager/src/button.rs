@@ -4,9 +4,11 @@
 //! est trouvé par UI Automation : le puzzle suit la barre latérale quand on l'élargit, et se
 //! cache quand elle est repliée.
 
+use betterext::follow::{Layout, Point, STALE_MS};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -26,7 +28,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, TrackMou
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsIconic, IsWindow,
     GetAncestor, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, LoadCursorW, RegisterClassW, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, ASFW_ANY, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    SetWindowPos, ShowWindow, ShowWindowAsync, PostMessageW, TranslateMessage, UpdateLayeredWindow, ASFW_ANY, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOT,
     GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST, IDC_HAND, MA_NOACTIVATE, MSG, OBJID_WINDOW, SWP_NOACTIVATE,
     SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WINEVENT_OUTOFCONTEXT,
@@ -110,7 +112,11 @@ impl Locator {
         if let Some(found) = self.found.as_ref().and_then(|(e, spot)| Some((Self::rect_of(e)?, *spot))) {
             return Some(found);
         }
-        self.found = None;
+        if self.found.take().is_some() {
+            // Repère tout juste perdu : sans doute la barre latérale qui se ferme. Chercher tout de
+            // suite bloquerait le puzzle au moment de le cacher.
+            self.last_search = Instant::now().checked_sub(Duration::from_millis(1700));
+        }
         // Recherche complète (tout l'arbre de Claude) : au plus toutes les 2 s.
         if self.last_search.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
             return None;
@@ -274,9 +280,6 @@ struct Button {
     is_shown: bool,
     /// Dernière position donnée (x, y, taille) : on ne replace que si elle change.
     placed: (i32, i32, i32),
-    /// Barre latérale de Claude redimensionnée à la souris : dernier déplacement du bouton
-    /// Paramètres. Le puzzle reste caché jusqu'au lâcher, puis réapparaît à sa nouvelle place.
-    resizing: Option<Instant>,
     started: Instant,
     last_seen: Option<Instant>,
     last_window_search: Instant,
@@ -340,8 +343,16 @@ impl Button {
             debug("fin de déplacement manquée : rattrapée");
             MOVING.store(false, Ordering::SeqCst);
         }
+        if is_folded() {
+            self.hide("barre latérale de Claude repliée");
+            return;
+        }
         let Some((gear, spot)) = self.locator.settings(self.claude) else {
-            self.hide("sélecteur Claude / Code et bouton Paramètres introuvables (barre latérale repliée ?)");
+            // Barre latérale tout juste rouverte : sa place est connue, sans attendre le sélecteur.
+            match FOLLOW.lock().unwrap_or_else(|e| e.into_inner()).reopened() {
+                Some(p) => self.show_at(p),
+                None => self.hide("sélecteur Claude / Code et bouton Paramètres introuvables (barre latérale repliée ?)"),
+            }
             return;
         };
         // Le sélecteur est un peu moins haut que les boutons de la barre du haut (26 contre 28) :
@@ -354,35 +365,20 @@ impl Button {
             self.size = size;
             render(self.hwnd, size, self.is_hover);
         }
-        // Claude déplacé à la souris : caché jusqu'au lâcher (`on_event`).
-        if MOVING.load(Ordering::SeqCst) {
-            self.hide("Claude en cours de déplacement");
-            return;
-        }
         let gap = (size as f32 / 7.0).round() as i32;
         let (x, y) = (gear.left - size - gap, top);
-        // Bouton Paramètres qui bouge souris enfoncée : la barre latérale est redimensionnée. Le
-        // suivre par à-coups (UI Automation, ~100 ms) est saccadé : caché jusqu'au lâcher.
-        let mouse_down = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } as u16 & 0x8000 != 0;
-        let moved = (x, y, size) != self.placed;
-        if moved && mouse_down && self.placed.2 != 0 {
-            self.resizing = Some(Instant::now());
-        }
-        let settling = self.resizing.is_some_and(|t| mouse_down || t.elapsed() < Duration::from_millis(150));
-        if settling {
-            // Caché avant de bouger : pas d'image intermédiaire.
-            self.hide("barre latérale de Claude en cours de redimensionnement");
-        } else {
-            self.resizing = None;
-        }
+        // Pendant que Claude bouge, sa mesure est en retard : la place calculée par `follow`.
+        let p = settle(Point { x, y }, self.claude, size);
+        self.show_at(p);
+    }
+
+    fn show_at(&mut self, Point { x, y }: Point) {
+        let size = self.size;
         // Position seulement si elle change ; l'ordre des fenêtres, à part (`order`).
-        if moved {
+        if (x, y, size) != self.placed {
             debug(format!("position ({x}, {y}) taille {size}"));
             unsafe { SetWindowPos(self.hwnd, std::ptr::null_mut(), x, y, size, size, SWP_NOZORDER | SWP_NOACTIVATE) };
             self.placed = (x, y, size);
-        }
-        if settling {
-            return;
         }
         // Affiché par `order`, sauf si une fenêtre recouvre sa place.
         SHOULD_SHOW.store(true, Ordering::SeqCst);
@@ -429,11 +425,10 @@ impl Button {
             return;
         }
         match event {
-            // Claude saisi à la souris : le puzzle disparaît, et revient au lâcher.
+            // Claude saisi à la souris : `follow` fait suivre le puzzle jusqu'au lâcher.
             // (MOVING est déjà mis à jour par `on_event`, même si le bouton était occupé.)
-            EVENT_SYSTEM_MOVESIZESTART => self.hide("Claude en cours de déplacement"),
             EVENT_SYSTEM_MOVESIZEEND => self.tick(),
-            // Agrandi, ancré, redimensionné sans la souris : le puzzle suit.
+            // Agrandi, ancré, déplacé sans la souris : le puzzle suit.
             EVENT_OBJECT_LOCATIONCHANGE if !MOVING.load(Ordering::SeqCst) => self.tick(),
             _ => {}
         }
@@ -480,6 +475,102 @@ impl Button {
         }
         Some(0)
     }
+}
+
+// ------------------------------------------------------------------ suivi à la souris
+
+/// Partagé entre le bouton et le fil qui suit la mise en page de Claude.
+struct Follow {
+    layout: Option<Layout>,
+    /// Dernier mouvement : la position annoncée par Claude date encore un moment.
+    moved: Option<Instant>,
+    /// Place du puzzle depuis le bord de la barre latérale et le haut de la fenêtre, mesurée
+    /// quand rien ne bouge.
+    rel: Option<Point>,
+}
+
+static FOLLOW: Mutex<Follow> = Mutex::new(Follow { layout: None, moved: None, rel: None });
+
+impl Follow {
+    fn computed(&self) -> Option<Point> {
+        let (l, rel) = (self.layout?, self.rel?);
+        Some(Point { x: l.chat_left() + rel.x, y: l.window.y + rel.y })
+    }
+}
+
+impl Follow {
+    /// Barre latérale rouverte depuis peu : la place du puzzle, avant que son repère soit retrouvé.
+    fn reopened(&self) -> Option<Point> {
+        let is_recent = self.moved.is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+        self.computed().filter(|_| is_recent && self.layout.is_some_and(|l| !too_narrow(&l)))
+    }
+}
+
+/// Barre latérale fermée, ou plus étroite que ne le permet Claude (en train de se fermer) : le
+/// puzzle n'y tient pas, et déborderait de la fenêtre.
+fn too_narrow(l: &Layout) -> bool {
+    l.sidebar < l.sidebar_range.map_or(1, |(min, _)| min - 2)
+}
+
+fn is_folded() -> bool {
+    FOLLOW.lock().unwrap_or_else(|e| e.into_inner()).layout.is_some_and(|l| too_narrow(&l))
+}
+
+/// Place à donner au puzzle (de taille `size`), `p` étant celle qu'annonce Claude.
+fn settle(p: Point, claude: HWND, size: i32) -> Point {
+    let mut f = FOLLOW.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(l) = f.layout else { return p };
+    if f.moved.is_some_and(|t| t.elapsed() < Duration::from_millis(STALE_MS)) {
+        return f.computed().unwrap_or(p);
+    }
+    // Le décalage n'est retenu que si les deux mesures vont ensemble : même fenêtre, et puzzle
+    // dans la barre latérale, près de son bord et de son haut.
+    let rel = Point { x: p.x - l.chat_left(), y: p.y - l.window.y };
+    let is_same_window = betterext::follow::window_frame(claude as isize) == Some(l.window);
+    if is_same_window && (-8 * size..-size).contains(&rel.x) && (0..l.window.h).contains(&rel.y) {
+        f.rel = Some(rel);
+        return p;
+    }
+    f.computed().unwrap_or(p)
+}
+
+/// Fil à part : à chaque image où Claude bouge, le puzzle bouge avec lui.
+fn follow() {
+    let mut was_moving = false;
+    let mut rest = 0;
+    betterext::follow::run(
+        |layout, moving| {
+            let target = {
+                let mut f = FOLLOW.lock().unwrap_or_else(|e| e.into_inner());
+                f.layout = layout;
+                f.moved = Some(Instant::now());
+                f.computed()
+            };
+            if moving != was_moving {
+                was_moving = moving;
+                debug(format!("{} : {layout:?}", if moving { "Claude bouge" } else { "Claude posé" }));
+            }
+            let button = WATCH_BUTTON.load(Ordering::Relaxed) as HWND;
+            // Sans la souris, la barre latérale ne change de largeur que pour se fermer ou s'ouvrir.
+            let is_toggling = moving && !betterext::follow::is_mouse_down() && layout.is_some_and(|l| l.sidebar != rest);
+            if !moving {
+                rest = layout.map_or(0, |l| l.sidebar);
+            }
+            if is_toggling || layout.is_none_or(|l| too_narrow(&l)) {
+                SHOULD_SHOW.store(false, Ordering::SeqCst);
+                unsafe { ShowWindowAsync(button, SW_HIDE) };
+                return;
+            }
+            if !moving {
+                unsafe { PostMessageW(button, WM_TIMER, 1, 0) }; // se replace, ou revient, sans attendre
+            }
+            if let Some(p) = target.filter(|_| unsafe { IsWindowVisible(button) } != 0) {
+                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                unsafe { SetWindowPos(button, std::ptr::null_mut(), p.x, p.y, 0, 0, flags) };
+            }
+        },
+        |_, _| {},
+    );
 }
 
 // ------------------------------------------------------------------ ordre des fenêtres
@@ -683,7 +774,6 @@ pub fn run() {
                 is_pressed: false,
                 is_shown: false,
                 placed: (0, 0, 0),
-                resizing: None,
                 started: Instant::now(),
                 last_seen: None,
                 last_window_search: Instant::now() - Duration::from_secs(60),
@@ -692,9 +782,10 @@ pub fn run() {
         });
         SetTimer(hwnd, 1, 100, None);
         WATCH_BUTTON.store(hwnd as isize, Ordering::Relaxed);
+        std::thread::spawn(follow);
         epoch();
         // Fenêtres de tous les processus qui changent de premier plan, bougent, apparaissent ou
-        // disparaissent : le puzzle revoit son ordre ; Claude saisi à la souris : il se cache.
+        // disparaissent : le puzzle revoit son ordre ; Claude saisi à la souris : il suit.
         let ranges = [
             (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
             (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),

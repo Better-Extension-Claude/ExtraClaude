@@ -12,6 +12,7 @@
 
 pub mod claude;
 pub mod events;
+pub mod follow;
 pub mod process;
 pub mod settings;
 pub mod theme;
